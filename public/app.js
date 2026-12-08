@@ -763,9 +763,9 @@ function filterActivity(events) {
 
 // Selection is separate from unread state. Previewing does not acknowledge a card.
 // A reading session keeps its original order even after rows leave the Unread list.
-const mail = { id: '', opened: false, sequence: [], galleryKey: '', gallery: null };
+const mail = { id: '', opened: false, sequence: [], galleryKey: '', gallery: null, comments: null };
 function clearReading() {
-  Object.assign(mail, { id: '', opened: false, sequence: [], galleryKey: '', gallery: null });
+  Object.assign(mail, { id: '', opened: false, sequence: [], galleryKey: '', gallery: null, comments: null });
 }
 function resetReadingForFilters() {
   if (state.view !== 'inbox') return;
@@ -836,6 +836,24 @@ function imageZoomButton(img, url) {
   trigger.setAttribute('aria-haspopup', 'dialog');
   trigger.append(img);
   return trigger;
+}
+// Re-renders reuse one comment section per open card, so a reply being typed keeps its text and focus.
+function letterComments(card) {
+  if (mail.comments?.cardId !== card.id) {
+    const epoch = state.epoch, section = commentSection(card, () => epoch === state.epoch && mail.comments === section, {
+      // Keep the card on screen after the reply marks it read, even under the Unread filter.
+      beforePost: () => { if (mail.id === card.id) pinLetter(card); },
+    });
+    Object.assign(section, { cardId: card.id, updatedAt: card.updatedAt });
+    mail.comments = section;
+  } else {
+    mail.comments.syncDraft();
+    if (mail.comments.updatedAt !== card.updatedAt) {
+      mail.comments.updatedAt = card.updatedAt;
+      mail.comments.refreshComments();
+    }
+  }
+  return mail.comments;
 }
 function letterGallery(card) {
   const key = `${card.id}:${card.updatedAt}`;
@@ -929,7 +947,13 @@ function renderInbox() {
     title.id = 'letter-title';
     letter.replaceChildren(title, node('p', 'mail-intro', hasActiveFilters() ? 'Change your filters in the workspace menu.' : state.filters.unread ? 'Choose All to revisit a message.' : 'Create a card from the workspace menu.'));
   } else {
-    letter.replaceChildren(...letterContents(card, { node, renderBody, actions: letterActions(card), gallery: letterGallery(card) }), commentSection(card, sheetVersion));
+    const comments = letterComments(card), typing = comments.contains(document.activeElement) ? document.activeElement : null;
+    const selection = typing?.tagName === 'TEXTAREA' ? [typing.selectionStart, typing.selectionEnd] : null;
+    letter.replaceChildren(...letterContents(card, { node, renderBody, actions: letterActions(card), gallery: letterGallery(card) }), comments);
+    if (typing) {
+      typing.focus({ preventScroll: true });
+      if (selection) typing.setSelectionRange(...selection);
+    }
   }
 }
 
@@ -2088,7 +2112,7 @@ function showCard(initialCard) {
 
   const images = topImageSection(card, version);
   const backlinks = backlinksSection(card, version);
-  const comments = commentSection(card, version);
+  const comments = commentSection(card, () => version === sheetVersion);
 
   // Properties panel fields
   const propStatus = editorInput('select', 'prop-status');
@@ -2440,46 +2464,50 @@ function showCard(initialCard) {
   );
   setDocSaveState('');
 }
-function commentSection(card, version) {
+// Unsent replies survive re-renders and switching between the reading pane and the editor.
+const commentDrafts = new Map();
+// isCurrent() reports whether this section's view is still on screen; stale fetches are ignored.
+// beforePost() runs as a reply is sent, before the card list refreshes.
+function commentSection(card, isCurrent, { beforePost } = {}) {
   const section = node('section', 'comments-section'),
     head = node('div', 'comments-head'),
     count = node('span', 'count', card.commentCount ? String(card.commentCount) : ''),
     list = node('div', 'comment-list');
   head.append(node('h3', '', 'Comments'), count);
-  const composer = node('form', 'comment-composer'),
-    input = node('textarea', 'comment-input'),
-    send = button('Add comment', () => {}, 'btn');
-  input.rows = 2;
+  const form = node('form', 'comment-form'),
+    input = node('textarea'),
+    formMessage = node('p', 'error-text'),
+    submit = node('button', 'btn primary', 'Post comment'),
+    formActions = node('div', 'comment-form-actions');
   input.maxLength = 10000;
-  input.placeholder = 'Reply to this card…';
+  input.rows = 2;
+  input.placeholder = 'Reply to your agents…';
   input.setAttribute('aria-label', 'Add a comment');
-  send.type = 'submit';
-  composer.append(input, send);
-  composer.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const text = input.value.trim();
-    if (!text) return;
-    send.disabled = true;
-    try {
-      await request(`${cardAPI(card.id)}/comments`, json('POST', { body: text }));
-      input.value = '';
-      await fetchComments();
-      refresh();
-    } catch (error) {
-      if (error !== stale) list.append(node('p', 'error-text', message(error)));
-    } finally {
-      send.disabled = false;
+  input.value = commentDrafts.get(card.id) || '';
+  formMessage.hidden = true;
+  submit.type = 'submit';
+  formActions.append(submit);
+  form.append(input, formMessage, formActions);
+  section.append(head, list, form);
+
+  input.addEventListener('input', () => {
+    if (input.value) commentDrafts.set(card.id, input.value);
+    else commentDrafts.delete(card.id);
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      form.requestSubmit();
     }
   });
-  section.append(head, list, composer);
 
   let revision = 0;
   const fetchComments = async () => {
     const ticket = ++revision;
-    list.replaceChildren(node('p', 'help', 'Loading comments…'));
+    if (!list.childElementCount) list.replaceChildren(node('p', 'help', 'Loading comments…'));
     try {
       const { comments } = await request(`${cardAPI(card.id)}/comments`);
-      if (version !== sheetVersion || ticket !== revision) return;
+      if (!isCurrent() || ticket !== revision) return;
       count.textContent = comments.length ? String(comments.length) : '';
       list.replaceChildren();
       if (!comments.length) {
@@ -2500,10 +2528,44 @@ function commentSection(card, version) {
         list.append(item);
       }
     } catch (error) {
-      if (error !== stale && version === sheetVersion && ticket === revision)
+      if (error !== stale && isCurrent() && ticket === revision)
         list.replaceChildren(node('p', 'error-text', message(error)), button('Retry comments', fetchComments));
     }
   };
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const text = input.value.trim();
+    if (!text || submit.disabled) return;
+    const epoch = state.epoch;
+    beforePost?.();
+    submit.disabled = true;
+    formMessage.hidden = true;
+    try {
+      const { comment } = await request(`${cardAPI(card.id)}/comments`, json('POST', { body: text }));
+      if (commentDrafts.get(card.id) === input.value) commentDrafts.delete(card.id);
+      input.value = '';
+      // Your own reply bumps the card's updatedAt; keep it from resurfacing as unread.
+      markCardRead({ id: card.id, updatedAt: comment?.createdAt || new Date().toISOString() });
+      if (isCurrent()) await fetchComments();
+      if (epoch !== state.epoch) return;
+      await refresh({ keepInbox: true });
+      const fresh = state.cards.find(c => c.id === card.id);
+      if (fresh && epoch === state.epoch) {
+        markCardRead(fresh);
+        render();
+      }
+    } catch (error) {
+      if (error !== stale && isCurrent()) {
+        formMessage.textContent = message(error);
+        formMessage.hidden = false;
+      }
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  section.refreshComments = fetchComments;
+  // Pick up a draft edited or sent from another view of the same card.
+  section.syncDraft = () => { if (document.activeElement !== input) input.value = commentDrafts.get(card.id) || ''; };
   fetchComments();
   return section;
 }
