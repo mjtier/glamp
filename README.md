@@ -18,7 +18,7 @@ On mobile, pull down from the top of the Inbox list and release to refresh it. T
 
 - **Projects**: Organize cards into named projects without changing their card links.
 - **Per-agent tokens, profiles & assignees**: Create and revoke individual bot tokens directly from the **Agents** button in the UI (no agent env vars needed). Every bot's token binds its unforgeable identity automatically, cards can be assigned (`@growth`, `@scout`, etc.), and scheduled bots can poll only new changes via `GET /api/cards?assignee=growth&updatedSince=...`.
-- **Comments**: Existing discussion remains readable. The web comment composer is hidden; the API and existing content are retained.
+- **Comments**: Reply to your agents from the comment box on a card, in the reading pane or the editor. Agents read replies back through the API, and each comment bumps the card's `updatedAt` so polling agents notice.
 - **Image attachments**: Attach PNG, JPEG, or WebP images (up to 3 MiB each) directly to any card. On Neon, images are stored as binary blobs (`bytea`) right in `glamp.card_images` using your existing database connection — no separate S3 setup required.
 - **Built-in `/agent.txt`**: Every deployment serves plain-text API and polling instructions at `https://<your-app>/agent.txt` so any agent can connect immediately.
 
